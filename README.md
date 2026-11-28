@@ -107,6 +107,37 @@ python simulator/cli.py heartbeat stop
 python simulator/cli.py loop stop
 ```
 
+### Rate control (Iteration 4, DDR-10)
+
+Each loop tick samples one sensor, which reports `free` or `occupied`; most samples
+repeat the previous state (`STATE_CHANGE_PROBABILITY` / `--state-change-probability`,
+0.3 by default, is the chance that a sample flips it). Every reading goes through
+`RateControlledTelemetryPublisher`, which wraps the MQTT publisher:
+
+1. **State-Change Data Filtering** (`StateTransitionFilter`): it keeps the last
+   published state of each sensor and drops the readings that do not change it.
+2. **Manage Sampling Rate**: a transition that arrives less than
+   `MIN_PUBLISH_WINDOW_MS` / `--min-window-ms` (10000 by default) after that sensor's
+   previous publication is dropped. The state is not committed, so the next sample
+   with the same state goes through once the window has passed.
+
+A transition to `occupied` is published as the same `ACTIVATED` signal as before,
+so the backend's telemetry contract does not change. A transition to `free` only
+updates the sensor's state: the contract has no message for it. Heartbeats bypass
+the filter and the window and keep going out every `HEARTBEAT_INTERVAL_SECONDS`.
+
+`stats` and `watch` show how many readings were sampled, published and suppressed
+by the filter and by the window (in `/stats` under `rateControl`), and `readings`
+lists the last readings with the decision taken for each:
+
+```
+WHEN       DEVICE                 STATE     DECISION
+16:25:17   S-1                    occupied  suppressed-by-filter
+16:25:16   S-1                    occupied  published
+16:25:15   S-2                    free      suppressed-by-window (1999ms left)
+16:25:13   S-1                    free      state-changed
+```
+
 ## Tests
 
 ```bash
@@ -127,8 +158,9 @@ python simulator/cli.py watch             # live dashboard (stats + last signals
 python simulator/cli.py status            # devices currently loaded
 python simulator/cli.py update            # reload the device list from the backend
 python simulator/cli.py devices A-1 A-2   # load device ids by hand, to test without the backend
-python simulator/cli.py emit              # publish one signal right now
-python simulator/cli.py emit --device-id A-1
+python simulator/cli.py readings -n 20    # last readings: published / suppressed by filter or window
+python simulator/cli.py emit              # sample one reading now (goes through filter and window)
+python simulator/cli.py emit --device-id A-1 --state occupied
 python simulator/cli.py loop stop|start   # pause / resume the automatic emission
 python simulator/cli.py heartbeat stop|start  # pause / resume the device heartbeats
 python simulator/cli.py listen            # subscribe to the broker and print the signals as they arrive
@@ -158,7 +190,8 @@ WHEN       DEVICE                  DURATION  SENT   ACK    TOPIC
 | GET | `/signals?limit=N` | last published signals (max 50) |
 | POST | `/update` | reload devices from the backend |
 | PUT | `/devices` | `{"deviceIds": [...]}` — set devices manually |
-| POST | `/emit` | `{"deviceId": "..."}` (optional) — publish one signal now |
+| GET | `/readings?limit=N` | last sampled readings and the filter/window decision (max 50) |
+| POST | `/emit` | `{"deviceId": "...", "state": "free"\|"occupied"}` (both optional) — sample one reading now |
 | POST | `/loop` | `{"action": "start"\|"stop"}` |
 | POST | `/heartbeat` | `{"action": "start"\|"stop"}` — pause / resume heartbeats |
 
