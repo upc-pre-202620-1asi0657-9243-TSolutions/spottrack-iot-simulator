@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 import requests
 from flask import Flask, jsonify, request
 
-from interfaces.mqtt_publisher import MqttPublisher
-from model.signal_generator import SignalGenerator
+from interfaces.rate_controlled_publisher import RateControlledTelemetryPublisher
+from model.occupancy import FREE, OCCUPIED, OccupancySampler
 
 logger = logging.getLogger(__name__)
 
@@ -17,14 +17,14 @@ class SimulatorApi:
 
     def __init__(
         self,
-        generator: SignalGenerator,
-        publisher: MqttPublisher,
+        sampler: OccupancySampler,
+        publisher: RateControlledTelemetryPublisher,
         backend_devices_url: str,
         emit_interval_seconds: int = 8,
         heartbeat_interval_seconds: int = 10,
         initial_device_ids=None
     ):
-        self._generator = generator
+        self._sampler = sampler
         self._publisher = publisher
         self._backend_devices_url = backend_devices_url
         self._emit_interval_seconds = emit_interval_seconds
@@ -114,6 +114,8 @@ class SimulatorApi:
                 "deviceSource": "pairing" if self._paired else "backend",
                 "lastUpdateAt": self._last_update_at,
                 "lastUpdateError": self._last_update_error,
+                "stateChangeProbability": self._sampler.change_probability,
+                "rateControl": self._publisher.rate_stats(),
                 "mqtt": self._publisher.stats(),
             }), 200
 
@@ -126,18 +128,34 @@ class SimulatorApi:
             limit = max(1, min(limit, 50))
             return jsonify({"signals": self._publisher.recent_signals(limit)}), 200
 
+        @app.route("/readings", methods=["GET"])
+        def readings():
+            """Last sampled readings and what the filter/window did with each one."""
+            try:
+                limit = int(request.args.get("limit", 10))
+            except ValueError:
+                return jsonify({"status": "error", "message": "limit must be an integer"}), 400
+            limit = max(1, min(limit, 50))
+            return jsonify({"readings": self._publisher.recent_readings(limit)}), 200
+
         @app.route("/emit", methods=["POST"])
         def emit():
-            """Fuerza la emisión de una señal, sin esperar al loop."""
+            """Fuerza una lectura sin esperar al loop; pasa igual por el filtro y la ventana."""
             body = request.get_json(silent=True) or {}
             device_id = body.get("deviceId")
             if device_id is not None and not isinstance(device_id, str):
                 return jsonify({"status": "error", "message": "deviceId must be a string"}), 400
+            state = body.get("state")
+            if state is not None and state not in (FREE, OCCUPIED):
+                return jsonify({"status": "error", "message": f"state must be '{FREE}' or '{OCCUPIED}'"}), 400
             try:
-                record = self._emit_once(device_id)
+                record = self._emit_once(device_id, state)
             except ValueError as e:
                 return jsonify({"status": "error", "message": str(e)}), 409
-            return jsonify({"status": "ok" if record["accepted"] else "error", "signal": record}), 200
+            signal = record["signal"]
+            status = "error" if signal is not None and not signal["accepted"] else "ok"
+            return jsonify({"status": status, "decision": record["decision"],
+                            "reading": record, "signal": signal}), 200
 
         @app.route("/loop", methods=["POST"])
         def loop_control():
@@ -166,9 +184,9 @@ class SimulatorApi:
 
     # ---------- emission ----------
 
-    def _emit_once(self, device_id=None):
-        signal = self._generator.generate(self._device_ids, device_id=device_id)
-        return self._publisher.publish_signal(signal)
+    def _emit_once(self, device_id=None, state=None):
+        reading = self._sampler.sample(self._device_ids, device_id=device_id, state=state)
+        return self._publisher.publish_reading(reading)
 
     def _simulation_loop(self):
         while True:

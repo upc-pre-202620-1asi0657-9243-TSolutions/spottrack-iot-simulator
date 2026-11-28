@@ -22,6 +22,9 @@ MQTT_CA_CERT = os.environ.get("MQTT_CA_CERT") or None
 MQTT_CREDENTIALS_FILE = os.environ.get("MQTT_CREDENTIALS_FILE") or None
 # TA-04: payloadJson del QR de pairing (deviceId, secret, host, port, caSha256, exp, profile)
 PAIRING_JSON = os.environ.get("PAIRING_JSON") or None
+# Iteracion 4 (DDR-10): ventana minima por sensor entre publicaciones y probabilidad de cambio de estado
+MIN_PUBLISH_WINDOW_MS = int(os.environ.get("MIN_PUBLISH_WINDOW_MS", 10000))
+STATE_CHANGE_PROBABILITY = float(os.environ.get("STATE_CHANGE_PROBABILITY", 0.3))
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
@@ -73,6 +76,32 @@ def _emit_json(body):
 
 # ---------------- rendering ----------------
 
+def _render_rate_control(stats):
+    rate = stats.get("rateControl")
+    if not rate:
+        return []
+    lines = [
+        "",
+        "Rate control (state-change filter + window)",
+        f"  min window        {rate['minWindowMs']}ms per sensor",
+        f"  change prob.      {stats.get('stateChangeProbability')}",
+        f"  readings sampled  {rate['readings']}",
+        f"  state changes     {rate['stateChanges']} (published {rate['published']} as signal, "
+        f"{rate['stateChanges'] - rate['published']} to free)",
+        f"  suppressed filter {_color(str(rate['suppressedByFilter']), YELLOW)} (no state change)",
+        f"  suppressed window {_color(str(rate['suppressedByWindow']), YELLOW)} (inside min window)",
+    ]
+    if rate["readings"]:
+        dropped = rate["suppressedByFilter"] + rate["suppressedByWindow"]
+        lines.append(f"  reduction         {100 * dropped / rate['readings']:.0f}% of readings not sent")
+    for device_id, c in sorted(rate["perDevice"].items()):
+        state = rate["lastPublishedState"].get(device_id, "-")
+        lines.append(_color(
+            f"    {device_id:<20} {state:<9} read {c['readings']:>4}  pub {c['published']:>3}  "
+            f"filter {c['suppressedByFilter']:>4}  window {c['suppressedByWindow']:>3}", DIM))
+    return lines
+
+
 def _render_stats(stats):
     mqtt_stats = stats["mqtt"]
     lines = [
@@ -98,6 +127,7 @@ def _render_stats(stats):
         f"  heartbeats sent   {mqtt_stats['heartbeats']}",
         f"  last heartbeat    {_ago(mqtt_stats['lastHeartbeatAt'])}",
     ]
+    lines += _render_rate_control(stats)
     if mqtt_stats.get("profiles"):
         lines.append("  payload profiles  " + ", ".join(f"{d}={p}" for d, p in mqtt_stats["profiles"].items()))
     if stats.get("lastUpdateError"):
@@ -126,6 +156,30 @@ def _render_signals(signals):
             print(_color(f"    error: {s['error']}", RED))
 
 
+_DECISION_COLORS = {
+    "published": GREEN,
+    "state-changed": GREEN,
+    "suppressed-by-filter": DIM,
+    "suppressed-by-window": YELLOW,
+}
+
+
+def _render_readings(readings):
+    if not readings:
+        print(_color("No readings sampled yet.", DIM))
+        return
+    print(f"{'WHEN':<10} {'DEVICE':<22} {'STATE':<9} DECISION")
+    for r in readings:
+        decision = r["decision"]
+        detail = ""
+        if decision == "suppressed-by-window":
+            detail = f" ({r['windowRemainingMs']}ms left)"
+        elif decision == "published" and r.get("signal") and not r["signal"]["accepted"]:
+            detail = " (MQTT FAIL)"
+        print(f"{r['timestamp'][11:19]:<10} {r['deviceId']:<22} {r['state']:<9} "
+              f"{_color(decision + detail, _DECISION_COLORS.get(decision, RESET))}")
+
+
 # ---------------- commands ----------------
 
 def cmd_serve(args):
@@ -133,9 +187,10 @@ def cmd_serve(args):
 
     from interfaces.api import SimulatorApi
     from interfaces.mqtt_publisher import MqttPublisher, load_credentials
+    from interfaces.rate_controlled_publisher import RateControlledTelemetryPublisher
+    from model.occupancy import OccupancySampler
     from model.pairing import PairingError, load_pairings
     from model.signal import SignalDurationConfig
-    from model.signal_generator import SignalGenerator
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -163,11 +218,18 @@ def cmd_serve(args):
     else:
         credentials = load_credentials(args.credentials_file)
 
-    generator = SignalGenerator(SignalDurationConfig(
-        min_duration_ms=args.min_duration_min * 60 * 1000,
-        max_duration_ms=args.max_duration_min * 60 * 1000,
-    ))
-    publisher = MqttPublisher(
+    if args.min_window_ms < 0:
+        print(_color("--min-window-ms must be >= 0", RED), file=sys.stderr)
+        raise SystemExit(2)
+    try:
+        sampler = OccupancySampler(SignalDurationConfig(
+            min_duration_ms=args.min_duration_min * 60 * 1000,
+            max_duration_ms=args.max_duration_min * 60 * 1000,
+        ), change_probability=args.state_change_probability)
+    except ValueError as e:
+        print(_color(f"--state-change-probability: {e}", RED), file=sys.stderr)
+        raise SystemExit(2)
+    mqtt_publisher = MqttPublisher(
         host=mqtt_host,
         port=mqtt_port,
         topic_prefix=args.topic_prefix,
@@ -175,8 +237,12 @@ def cmd_serve(args):
         ca_cert=args.ca_cert,
         profiles=profiles,
     )
+    publisher = RateControlledTelemetryPublisher(mqtt_publisher, min_window_ms=args.min_window_ms)
+    logging.getLogger("rate-control").info(
+        "Rate control: min window %dms per sensor, state change probability %.2f",
+        args.min_window_ms, args.state_change_probability)
     api = SimulatorApi(
-        generator=generator,
+        sampler=sampler,
         publisher=publisher,
         backend_devices_url=args.backend_url,
         emit_interval_seconds=args.interval,
@@ -221,6 +287,13 @@ def cmd_signals(args):
     _render_signals(body["signals"])
 
 
+def cmd_readings(args):
+    _, body = _request(args, "GET", "/readings", params={"limit": args.limit})
+    if args.json:
+        return _emit_json(body)
+    _render_readings(body["readings"])
+
+
 def cmd_update(args):
     code, body = _request(args, "POST", "/update")
     if args.json:
@@ -247,13 +320,18 @@ def cmd_devices(args):
 
 def cmd_emit(args):
     payload = {"deviceId": args.device_id} if args.device_id else {}
+    if args.state:
+        payload["state"] = args.state
     code, body = _request(args, "POST", "/emit", json=payload)
     if args.json:
         return _emit_json(body)
     if code != 200:
         print(_color(f"Emit failed: {body.get('message')}", RED))
         raise SystemExit(1)
-    _render_signals([body["signal"]])
+    _render_readings([body["reading"]])
+    if body.get("signal"):
+        print()
+        _render_signals([body["signal"]])
 
 
 def cmd_loop(args):
@@ -281,10 +359,14 @@ def cmd_watch(args):
         while True:
             _, stats = _request(args, "GET", "/stats")
             _, signals = _request(args, "GET", "/signals", params={"limit": args.limit})
+            _, readings = _request(args, "GET", "/readings", params={"limit": args.limit})
             print("\033[2J\033[H", end="")
             print(_color(f"spottrack simulator @ {args.url}  ({time.strftime('%H:%M:%S')})", DIM))
             print()
             _render_stats(stats)
+            print()
+            print(f"Last {args.limit} readings")
+            _render_readings(readings["readings"])
             print()
             print(f"Last {args.limit} signals")
             _render_signals(signals["signals"])
@@ -371,6 +453,11 @@ def build_parser():
     p.add_argument("--heartbeat-interval", type=int,
                    default=int(os.environ.get("HEARTBEAT_INTERVAL_SECONDS", 10)),
                    help="seconds between heartbeats of each device")
+    p.add_argument("--min-window-ms", type=int, default=MIN_PUBLISH_WINDOW_MS,
+                   help="minimum ms between two publications of the same sensor (default MIN_PUBLISH_WINDOW_MS)")
+    p.add_argument("--state-change-probability", type=float, default=STATE_CHANGE_PROBABILITY,
+                   help="probability that a sample flips the sensor's free/occupied state "
+                        "(default STATE_CHANGE_PROBABILITY)")
     p.add_argument("--min-duration-min", type=int, default=5, help="minimum signal duration in minutes")
     p.add_argument("--max-duration-min", type=int, default=20, help="maximum signal duration in minutes")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -389,8 +476,14 @@ def build_parser():
     p.add_argument("device_ids", nargs="+")
     p.set_defaults(func=cmd_devices)
 
-    p = sub.add_parser("emit", parents=[common], help="publish one signal right now")
+    p = sub.add_parser("readings", parents=[common],
+                       help="last sampled readings and whether they were published or suppressed")
+    p.add_argument("-n", "--limit", type=int, default=10)
+    p.set_defaults(func=cmd_readings)
+
+    p = sub.add_parser("emit", parents=[common], help="sample one reading now (goes through filter and window)")
     p.add_argument("--device-id", help="device to emit for (default: random from the loaded ones)")
+    p.add_argument("--state", choices=["free", "occupied"], help="force the reading's state")
     p.set_defaults(func=cmd_emit)
 
     p = sub.add_parser("loop", parents=[common], help="start or stop the emission loop")
