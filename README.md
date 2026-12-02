@@ -1,8 +1,14 @@
 # spottrack-iot-simulator
 
-IoT simulator for the spottrack app. It pulls the device list from the backend,
-generates parking signals and publishes them to an MQTT broker, exposing an HTTP
-API plus a CLI to check how it is running and whether the signals were actually sent.
+IoT simulator for the spottrack app. It asks the backend which sensors should get
+simulated traffic, generates random occupancy for them and publishes it to the MQTT
+brokers (TLS, one login per sensor), exposing an HTTP API plus a CLI to check how it
+is running and whether the signals were actually sent.
+
+Motion only reaches the backend through this IoT path: the web app has no manual
+"simulate motion" buttons. An admin turns on **Simulated traffic** for a gym on the
+`/iot` page, the backend adds that gym's sensors to the simulation feed, and the
+simulator picks them up on its next poll (within `FEED_POLL_SECONDS`, 30 s by default).
 
 ## Install
 
@@ -22,23 +28,68 @@ Configuration comes from flags or environment variables:
 
 | Variable | Flag | Default |
 |---|---|---|
+| `SIMULATION_FEED_URL` | `--feed-url` | — (e.g. `https://<backend>/api/v1/monitoring/simulation/devices`) |
+| `SIMULATOR_API_TOKEN` | `--simulator-token` | — (required with the feed, sent as `X-Simulator-Token`) |
+| `FEED_POLL_SECONDS` | `--feed-poll-seconds` | `30` |
 | `MQTT_HOST` | `--mqtt-host` | `localhost` |
-| `MQTT_PORT` | `--mqtt-port` | `1883` |
+| `MQTT_PORT` | `--mqtt-port` | `1883` (the dev brokers listen on **8883, TLS**) |
+| `MQTT_CA_CERT` | `--ca-cert` | — (plain TCP) |
+| `MQTT_CA_CERT_B64` | — | — (base64 of the CA PEM, used when `MQTT_CA_CERT` is not set) |
 | `MQTT_TOPIC_PREFIX` | `--topic-prefix` | `sensors` |
-| `BACKEND_DEVICES_URL` | `--backend-url` | `http://localhost:8080/api/devices` |
+| `SIMULATOR_HOST` | `--host` | `127.0.0.1` (address of the HTTP API) |
 | `SIMULATOR_PORT` | `--port` | `5000` |
 | `EMIT_INTERVAL_SECONDS` | `--interval` | `8` |
 | `HEARTBEAT_INTERVAL_SECONDS` | `--heartbeat-interval` | `10` |
+| `MIN_PUBLISH_WINDOW_MS` | `--min-window-ms` | `10000` |
+| `STATE_CHANGE_PROBABILITY` | `--state-change-probability` | `0.3` |
 | — | `--min-duration-min` / `--max-duration-min` | `5` / `20` |
-| `MQTT_CA_CERT` | `--ca-cert` | — (plain TCP) |
 | `PAIRING_JSON` | `--pairing-json` (repeatable) | — |
 | `MQTT_CREDENTIALS_FILE` | `--credentials-file` (legacy) | — |
+| `BACKEND_DEVICES_URL` | `--backend-url` (legacy) | — (no default: the old `/api/devices` endpoint is gone) |
+
+Device sources (use only one): the **simulation feed** (recommended), one or more
+**pairing QRs**, or a **credentials file** (legacy). Without any of them, devices can
+be loaded by hand with `devices A-1 A-2` (anonymous MQTT), or from `BACKEND_DEVICES_URL`
+with `update` if you point it at an endpoint returning `[{"deviceId": "..."}]`.
+
+Signals and heartbeats are published with **QoS 1**. Each `ACTIVATED` signal carries a
+`durationMs` between 5 and 20 minutes, which the backend uses as the machine's activity
+window; heartbeats are never counted as motion.
 
 The MQTT connection is made in the background: if the broker is down the simulator
 still starts, keeps retrying and reconnects on its own. Signals published while
 disconnected are counted as failed and shown as such by the CLI.
 
-### Pairing by QR (recommended, TA-04)
+### Simulation feed (recommended)
+
+```bash
+# CA of the brokers (spottrack-platform/infra/terraform)
+./tf.sh dev output -raw mqtt_ca_cert > mqtt-ca.crt
+
+SIMULATION_FEED_URL=https://<backend>/api/v1/monitoring/simulation/devices \
+SIMULATOR_API_TOKEN=<token configured in the backend> \
+MQTT_HOST=<broker host> MQTT_PORT=8883 MQTT_CA_CERT=mqtt-ca.crt \
+  python simulator/cli.py serve
+```
+
+Every `FEED_POLL_SECONDS` the simulator calls the feed with the header
+`X-Simulator-Token` and gets the sensors of the gyms with simulated traffic enabled:
+
+```json
+[{"deviceId": "SENSOR-001", "username": "SENSOR-001", "password": "...", "payloadProfile": "default"}]
+```
+
+* a new entry opens its own MQTT connection (TLS to `MQTT_HOST:MQTT_PORT` with `username`/`password`)
+  and starts publishing heartbeats and occupancy in its `payloadProfile`;
+* an entry that disappears (the admin turned the toggle off) is disconnected and forgotten;
+* an entry whose password or profile changed reconnects with the new values;
+* if a poll fails (backend down, `401` wrong token, `503` feed not configured, malformed
+  body) the current devices are kept and the error shows in `stats` (`feed error`).
+
+`update` polls the feed right away; `devices` answers 409 because the backend decides the
+devices. Passwords and the token are never logged nor returned by the API.
+
+### Pairing by QR (TA-04)
 
 Instead of passwords taken from Terraform outputs, a sensor gets its credentials
 and payload profile from the pairing QR issued by the backend
@@ -81,7 +132,7 @@ is **legacy**, only for brokers in `static` mode.
 | `default` | `{"deviceId","signalType","durationMs","timestamp"}` | `{"deviceId","timestamp"}` |
 | `compact-emulator` | `{"dev","sig":"mv","dur"(seconds),"ts"}` | `{"dev","sig":"hb","ts"}` |
 
-Devices without a pairing use `default`.
+Devices without a pairing (or a feed `payloadProfile`) use `default`.
 
 Signals in the `default` profile are published to `sensors/<deviceId>/signal` as:
 
@@ -141,7 +192,8 @@ WHEN       DEVICE                 STATE     DECISION
 ## Tests
 
 ```bash
-python -m unittest discover -s tests
+pip install pytest
+python -m pytest            # or: python -m unittest discover -s tests
 ```
 
 ## CLI
@@ -156,7 +208,7 @@ python simulator/cli.py stats             # full picture: devices, loop, broker,
 python simulator/cli.py signals -n 20     # last signals: sent ok / FAIL, and whether the broker acked
 python simulator/cli.py watch             # live dashboard (stats + last signals), refreshed every 2s
 python simulator/cli.py status            # devices currently loaded
-python simulator/cli.py update            # reload the device list from the backend
+python simulator/cli.py update            # poll the simulation feed now (or the legacy device list)
 python simulator/cli.py devices A-1 A-2   # load device ids by hand, to test without the backend
 python simulator/cli.py readings -n 20    # last readings: published / suppressed by filter or window
 python simulator/cli.py emit              # sample one reading now (goes through filter and window)
@@ -188,27 +240,49 @@ WHEN       DEVICE                  DURATION  SENT   ACK    TOPIC
 | GET | `/status` | devices currently loaded |
 | GET | `/stats` | simulator + MQTT publisher counters |
 | GET | `/signals?limit=N` | last published signals (max 50) |
-| POST | `/update` | reload devices from the backend |
+| POST | `/update` | poll the simulation feed now (or the legacy `BACKEND_DEVICES_URL`) |
 | PUT | `/devices` | `{"deviceIds": [...]}` — set devices manually |
 | GET | `/readings?limit=N` | last sampled readings and the filter/window decision (max 50) |
 | POST | `/emit` | `{"deviceId": "...", "state": "free"\|"occupied"}` (both optional) — sample one reading now |
 | POST | `/loop` | `{"action": "start"\|"stop"}` |
 | POST | `/heartbeat` | `{"action": "start"\|"stop"}` — pause / resume heartbeats |
 
-## Running on the VM
+## Running on the VM (Docker)
+
+The image runs `python simulator/cli.py serve` as a non-root user. Configuration lives in
+`/etc/spottrack-simulator.env` on the VM (readable by root only, it holds the token):
 
 ```bash
-git clone <repo> && cd spottrack-iot-simulator
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-MQTT_HOST=<broker-host> BACKEND_DEVICES_URL=<backend>/api/devices \
-  .venv/bin/python simulator/cli.py serve
+sudo install -m 600 /dev/null /etc/spottrack-simulator.env
+sudo tee /etc/spottrack-simulator.env >/dev/null <<'ENV'
+SIMULATION_FEED_URL=https://136-112-111-65.sslip.io/api/v1/monitoring/simulation/devices
+SIMULATOR_API_TOKEN=<token configured in the backend>
+FEED_POLL_SECONDS=30
+MQTT_HOST=<broker host>
+MQTT_PORT=8883
+MQTT_CA_CERT_B64=<output of: base64 -w0 mqtt-ca.crt>
+ENV
 ```
 
-Then, from your machine, check it with:
+Then build and (re)start the `spottrack-simulator` container (`--restart=always`):
 
 ```bash
-python simulator/cli.py --url http://<vm-ip>:5000 watch
+curl -fsSL https://raw.githubusercontent.com/upc-pre-202620-1asi0657-9243-TSolutions/spottrack-iot-simulator/develop/deploy/run-on-vm.sh | bash
+# or, from a clone: ./deploy/run-on-vm.sh   (BRANCH=..., APP_DIR=..., ENV_FILE=... to override)
 ```
 
-Open port 5000 only to whoever needs to monitor it — the API has no authentication,
-and Flask's development server is not meant for production traffic.
+The script pulls the repo into `~/spottrack-iot-simulator`, builds `spottrack-simulator:latest`
+and publishes the API **only on `127.0.0.1:5000`**: it has no authentication and Flask's
+development server is not meant for public traffic. Monitor it from the VM, or through an
+SSH tunnel from your machine:
+
+```bash
+docker logs -f spottrack-simulator
+docker exec spottrack-simulator python simulator/cli.py stats
+
+ssh -L 5000:127.0.0.1:5000 <vm>        # then, locally:
+python simulator/cli.py watch
+```
+
+Without Docker, the same works from a venv: `SIMULATOR_HOST` defaults to `127.0.0.1`, so
+the API stays local unless you set it to `0.0.0.0` on purpose.
