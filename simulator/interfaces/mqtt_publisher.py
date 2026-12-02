@@ -4,7 +4,7 @@ import ssl
 import threading
 from collections import deque
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple, Union
 
 import paho.mqtt.client as mqtt
 
@@ -15,6 +15,11 @@ logger = logging.getLogger(__name__)
 
 RECENT_SIGNALS_SIZE = 50
 SHARED = "__shared__"
+# signals and heartbeats go out with QoS 1: the broker acks them, paho resends until it does
+QOS = 1
+
+# password (user = device id, pairing / credentials file) or (username, password) (simulation feed)
+Credential = Union[str, Tuple[str, str]]
 
 
 def _now() -> str:
@@ -44,12 +49,12 @@ class MqttPublisher:
     """
 
     def __init__(self, host: str, port: int = 1883, topic_prefix: str = "sensors",
-                 credentials: Optional[Dict[str, str]] = None, ca_cert: Optional[str] = None,
+                 credentials: Optional[Dict[str, Credential]] = None, ca_cert: Optional[str] = None,
                  profiles: Optional[Dict[str, str]] = None):
         self._host = host
         self._port = port
         self._topic_prefix = topic_prefix
-        self._credentials = credentials
+        self._credentials = dict(credentials) if credentials is not None else None
         self._ca_cert = ca_cert
         # payloadProfile per device (from the pairing QR); the rest publish the default format
         self._profiles = dict(profiles or {})
@@ -111,10 +116,44 @@ class MqttPublisher:
         with self._lock:
             self._missing_credentials &= wanted
 
+    def set_credentials(self, device_id: str, username: str, password: str, profile: Optional[str] = None):
+        """Adds or replaces a device's MQTT login (simulation feed). If it changed while
+        connected, the connection is closed: the next set_devices opens it again."""
+        if not self._per_device:
+            raise ValueError("set_credentials needs per-device credentials")
+        with self._lock:
+            before = (self._username_password(device_id) if device_id in self._credentials else None,
+                      self._profiles.get(device_id))
+            self._credentials[device_id] = (username, password)
+            if profile:
+                self._profiles[device_id] = profile
+            else:
+                self._profiles.pop(device_id, None)
+            changed = before != ((username, password), self._profiles.get(device_id))
+            connected_before = device_id in self._clients
+        if changed and connected_before:
+            self._close(device_id)
+
+    def forget_credentials(self, device_ids: Iterable[str]):
+        """Drops the login of devices no longer listed (closing their connection if still open)."""
+        for device_id in device_ids:
+            self._close(device_id)
+            with self._lock:
+                if self._credentials is not None:
+                    self._credentials.pop(device_id, None)
+                self._profiles.pop(device_id, None)
+                self._missing_credentials.discard(device_id)
+
+    def _username_password(self, key: str) -> Tuple[str, str]:
+        credential = self._credentials[key]
+        if isinstance(credential, tuple):
+            return credential
+        return key, credential
+
     def _open(self, key: str):
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, userdata=key)
         if key != SHARED:
-            client.username_pw_set(key, self._credentials[key])
+            client.username_pw_set(*self._username_password(key))
         if self._ca_cert:
             client.tls_set(ca_certs=self._ca_cert, tls_version=ssl.PROTOCOL_TLS_CLIENT)
         client.on_connect = self._on_connect
@@ -192,7 +231,7 @@ class MqttPublisher:
         if client is None:
             sent, mid, error = False, None, f"no MQTT connection for {signal.device_id}"
         else:
-            info = client.publish(topic, payload)
+            info = client.publish(topic, payload, qos=QOS)
             sent, mid = info.rc == mqtt.MQTT_ERR_SUCCESS, info.mid
             error = None if sent else mqtt.error_string(info.rc)
 
@@ -238,7 +277,7 @@ class MqttPublisher:
     def publish_heartbeat(self, device_id: str) -> bool:
         """Sign of life for one device; the backend marks it offline when these stop.
 
-        QoS 0 on purpose: a lost heartbeat is simply replaced by the next one.
+        QoS 1 like the signals: the backend's online/offline detection depends on them.
         """
         _, client, connected = self._client_for(device_id)
         if client is None or not connected:
@@ -246,7 +285,7 @@ class MqttPublisher:
         topic = f"{self._topic_prefix}/{device_id}/heartbeat"
         timestamp = _now()
         payload = json.dumps(heartbeat_payload(device_id, timestamp, self.profile_of(device_id)))
-        info = client.publish(topic, payload, qos=0)
+        info = client.publish(topic, payload, qos=QOS)
         sent = info.rc == mqtt.MQTT_ERR_SUCCESS
         if sent:
             with self._lock:

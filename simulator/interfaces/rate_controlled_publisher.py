@@ -177,6 +177,12 @@ class RateControlledTelemetryPublisher:
                 self._window.forget(device_id)
         self._inner.set_devices(wanted)
 
+    def set_credentials(self, device_id: str, username: str, password: str, profile: Optional[str] = None):
+        self._inner.set_credentials(device_id, username, password, profile)
+
+    def forget_credentials(self, device_ids: Iterable[str]):
+        self._inner.forget_credentials(device_ids)
+
     def publish_heartbeat(self, device_id: str) -> bool:
         """Heartbeats are not rate-controlled: the backend's connection detection relies on them."""
         return self._inner.publish_heartbeat(device_id)
