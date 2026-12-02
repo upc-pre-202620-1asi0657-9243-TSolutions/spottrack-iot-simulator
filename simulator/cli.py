@@ -485,6 +485,54 @@ def cmd_listen(args):
     print(f"\n{received['count']} message(s) received.")
 
 
+def cmd_send(args):
+    """Acts as one device: publishes a single signal straight to the broker (no simulator API)."""
+    from interfaces.signal_sender import build_message, pick_device, publish_once
+    from model.payload_profiles import DEFAULT_PROFILE
+
+    username, password, device_id, profile = args.username, args.password, args.device, args.profile
+    if not username:
+        if not (args.feed_url and args.token):
+            print(_color("Give --username/--password, or --feed-url and --token to take a device "
+                         "from the simulation feed.", RED), file=sys.stderr)
+            raise SystemExit(2)
+        from interfaces.simulation_feed_source import SimulationFeedSource
+        from model.simulation_feed import FeedError
+        try:
+            device = pick_device(SimulationFeedSource(args.feed_url, args.token, publisher=None).fetch(), device_id)
+        except (FeedError, ValueError) as e:
+            print(_color(str(e), RED), file=sys.stderr)
+            raise SystemExit(2)
+        username, password, device_id = device.username, device.password, device.device_id
+        profile = profile or device.profile
+    device_id = device_id or username
+    if args.wrong_password:
+        password = "wrong-password"
+    try:
+        topic, payload = build_message(device_id, args.kind, int(args.duration_min * 60_000),
+                                       profile or DEFAULT_PROFILE, args.topic_prefix,
+                                       topic_device=args.topic_device, raw_payload=args.payload)
+        ca_cert = resolve_ca_cert(args.ca_cert, MQTT_CA_CERT_B64)
+        result = publish_once(args.mqtt_host, args.mqtt_port, username, password, ca_cert,
+                              f"send-{device_id[:8]}-{int(time.time())}", topic, payload)
+    except ValueError as e:
+        print(_color(str(e), RED), file=sys.stderr)
+        raise SystemExit(2)
+    except OSError as e:
+        print(_color(f"Cannot reach the broker at {args.mqtt_host}:{args.mqtt_port}: {e}", RED), file=sys.stderr)
+        raise SystemExit(2)
+
+    print(f"{_color('TOPIC', DIM)}    {result.topic}")
+    print(f"{_color('PAYLOAD', DIM)}  {result.payload}")
+    if not result.connected:
+        print(_color(f"REFUSED  connection: {result.connect_reason}", RED))
+        raise SystemExit(1)
+    if not result.published:
+        print(_color(f"REJECTED publish: {result.publish_reason}", RED))
+        raise SystemExit(1)
+    print(_color(f"SENT     broker acknowledged (QoS 1): {result.publish_reason}", GREEN))
+
+
 # ---------------- parser ----------------
 
 def build_parser():
@@ -586,6 +634,25 @@ def build_parser():
     p.add_argument("--username", help="MQTT user (e.g. the backend service account)")
     p.add_argument("--password")
     p.set_defaults(func=cmd_listen)
+
+    p = sub.add_parser("send", help="act as one device and publish a single signal straight to the broker")
+    p.add_argument("kind", nargs="?", default="motion", choices=["motion", "heartbeat"])
+    p.add_argument("--mqtt-host", default=MQTT_HOST)
+    p.add_argument("--mqtt-port", type=int, default=MQTT_PORT)
+    p.add_argument("--ca-cert", default=MQTT_CA_CERT, help="CA file to connect with TLS")
+    p.add_argument("--topic-prefix", default=TOPIC_PREFIX)
+    p.add_argument("--username", help="device login (its device id); skips the feed")
+    p.add_argument("--password")
+    p.add_argument("--device", help="device id (default: the username, or the first device of the feed)")
+    p.add_argument("--feed-url", default=SIMULATION_FEED_URL, help="take the device login from the simulation feed")
+    p.add_argument("--token", default=SIMULATOR_API_TOKEN, help="X-Simulator-Token for the feed")
+    p.add_argument("--profile", choices=["default", "compact-emulator"],
+                   help="payload format (default: the device's profile in the feed, else 'default')")
+    p.add_argument("--duration-min", type=float, default=10, help="activity window of a motion signal")
+    p.add_argument("--topic-device", help="publish on ANOTHER device's topic (the broker ACL must reject it)")
+    p.add_argument("--wrong-password", action="store_true", help="log in with a wrong password (must be refused)")
+    p.add_argument("--payload", help="raw body to send instead of the generated one (e.g. malformed JSON)")
+    p.set_defaults(func=cmd_send)
 
     return parser
 
