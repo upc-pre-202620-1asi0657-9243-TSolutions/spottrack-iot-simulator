@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consola de brokers</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8; --panel: #ffffff; --text: #1b1f24; --muted: #5d6673; --border: #d9dde3;
+    --ok: #157f3b; --ok-bg: #e3f5e9; --bad: #b42318; --bad-bg: #fde8e6;
+    --warn: #8a5a00; --warn-bg: #fff3d6; --info: #1f5fbf; --info-bg: #e5eefc;
+    --neutral-bg: #eceff3; --accent: #1f5fbf;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151a; --panel: #1b2027; --text: #e7eaee; --muted: #9aa4b1; --border: #2e3540;
+      --ok: #5fd38a; --ok-bg: #173523; --bad: #ff8a80; --bad-bg: #3d1b1a;
+      --warn: #f3c15b; --warn-bg: #3a2f12; --info: #8ab4ff; --info-bg: #1a2a45;
+      --neutral-bg: #262c35; --accent: #8ab4ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow-x: hidden;
+  }
+  header p, .msg, #lb-summary, .legend span { overflow-wrap: anywhere; }
+  header, main { max-width: 1100px; margin: 0 auto; padding: 0 16px; }
+  header { padding-top: 20px; padding-bottom: 8px; }
+  h1 { font-size: 1.45rem; line-height: 1.25; margin: 0 0 4px; }
+  h2 { font-size: 1.1rem; line-height: 1.3; margin: 0; }
+  h3 { font-size: 1rem; line-height: 1.3; margin: 0; overflow-wrap: anywhere; }
+  p { margin: 0; }
+  .muted { color: var(--muted); }
+  .small { font-size: 0.85rem; line-height: 1.45; }
+  section.panel {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px; margin: 16px 0;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+  .spread { justify-content: space-between; }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); margin-top: 12px; }
+  .card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 0; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin-top: 8px; line-height: 1.4; }
+  .kv dt { color: var(--muted); font-size: 0.85rem; line-height: 1.4; }
+  .kv dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .delta { font-size: 0.8rem; color: var(--info); margin-left: 4px; }
+  .badge {
+    display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.78rem;
+    line-height: 1.5; font-weight: 600; white-space: nowrap; background: var(--neutral-bg); color: var(--muted);
+  }
+  .ok { background: var(--ok-bg); color: var(--ok); }
+  .bad { background: var(--bad-bg); color: var(--bad); }
+  .warn { background: var(--warn-bg); color: var(--warn); }
+  .info { background: var(--info-bg); color: var(--info); }
+  .msg { margin-top: 10px; padding: 8px 10px; border-radius: 6px; font-size: 0.88rem; line-height: 1.45; overflow-wrap: anywhere; }
+  .msg:empty { display: none; }
+  button, select, input, textarea {
+    font: inherit; line-height: 1.4; color: var(--text); background: var(--panel);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; max-width: 100%;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--panel); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: 0.6; cursor: progress; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem; line-height: 1.4; min-width: 0; }
+  label.check { flex-direction: row; align-items: center; gap: 8px; }
+  .form { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); margin-top: 12px; }
+  .form > * { min-width: 0; }
+  select, input:not([type=checkbox]) { width: 100%; }
+  .form .wide { grid-column: 1 / -1; }
+  textarea { width: 100%; min-height: 60px; font-family: ui-monospace, Menlo, monospace; font-size: 0.85rem; }
+  .table-wrap { overflow-x: auto; margin-top: 12px; max-width: 100%; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.85rem; line-height: 1.45; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  td.mono { font-family: ui-monospace, Menlo, monospace; font-size: 0.8rem; overflow-wrap: anywhere; word-break: break-all; min-width: 160px; }
+  .legend { display: grid; gap: 6px; margin-top: 12px; font-size: 0.86rem; line-height: 1.45; }
+  .legend div { display: flex; gap: 8px; align-items: baseline; }
+  .spinner::before { content: "⟳ "; }
+  @media (max-width: 520px) {
+    section.panel { padding: 12px; }
+    .kv dd { text-align: left; }
+    th:nth-child(5), td:nth-child(5) { display: none; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Consola de brokers MQTT</h1>
+  <p class="muted small" id="cfg">Cargando configuración…</p>
+</header>
+<main>
+
+<section class="panel" id="brokers-panel">
+  <div class="row spread">
+    <h2>Brokers</h2>
+    <div class="row">
+      <label class="check"><input type="checkbox" id="auto"> Auto (10 s)</label>
+      <button id="refresh">Actualizar</button>
+      <button id="refresh-stats" title="Contadores vía SSH por IAP (tarda unos segundos)">Contadores $SYS</button>
+    </div>
+  </div>
+  <p class="small muted" id="lb-summary" style="margin-top:8px">Balanceador: cargando…</p>
+  <div class="msg" id="brokers-msg"></div>
+  <div class="grid" id="broker-cards"></div>
+  <p class="small muted" style="margin-top:10px">
+    Los contadores son de cada broker desde su último arranque. El delta (+n) es respecto a la lectura anterior.
+    Si $SYS no está permitido para el admin de dynsec, se muestra «conexiones (log)»: líneas «New client connected» de los últimos minutos.
+  </p>
+</section>
+
+<section class="panel" id="send-panel">
+  <h2>Enviar señal</h2>
+  <p class="small muted">Se conecta como un dispositivo del feed de simulación, a través del balanceador (el balanceador elige el broker).</p>
+  <form id="send-form" class="form" autocomplete="off">
+    <label>Tipo
+      <select name="kind"><option value="motion">motion</option><option value="heartbeat">heartbeat</option></select>
+    </label>
+    <label>Dispositivo
+      <select name="device" id="device"><option value="">(cargando…)</option></select>
+    </label>
+    <label>Perfil
+      <select name="profile"><option value="">del dispositivo</option><option value="default">default</option><option value="compact-emulator">compact-emulator</option></select>
+    </label>
+    <label>Duración (min)
+      <input name="durationMin" type="number" min="0.1" max="1440" step="0.1" value="10">
+    </label>
+    <label>Cantidad (1–20)
+      <input name="count" type="number" min="1" max="20" step="1" value="1">
+    </label>
+    <label class="check wide"><input type="checkbox" name="wrongPassword"> Contraseña incorrecta (debe ser REFUSED)</label>
+    <label class="check wide"><input type="checkbox" id="use-topic"> Publicar en el tópico de otro dispositivo (ACL: debe ser REJECTED)</label>
+    <label class="wide" id="topic-wrap" hidden>Dispositivo del tópico
+      <select name="topicDevice" id="topic-device"></select>
+    </label>
+    <label class="check wide"><input type="checkbox" id="use-raw"> Payload crudo (p. ej. JSON malformado)</label>
+    <label class="wide" id="raw-wrap" hidden>Payload
+      <textarea name="rawPayload">{not json</textarea>
+    </label>
+    <div class="wide row"><button class="primary" type="submit" id="send-btn">Enviar</button><span class="small muted" id="send-info"></span></div>
+  </form>
+  <div class="msg" id="send-msg"></div>
+  <div class="table-wrap">
+    <table id="results" hidden>
+      <thead><tr><th>#</th><th>Resultado</th><th>Motivo</th><th>Tópico / payload</th><th>ms</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="legend">
+    <div><span class="badge ok">SENT</span><span>El broker aceptó la conexión y confirmó la publicación (PUBACK QoS 1). Que el backend la procese es otra cosa: un payload inválido llega como SENT y el backend lo cuenta en «señales rechazadas».</span></div>
+    <div><span class="badge bad">REFUSED</span><span>El broker rechazó la conexión (CONNACK: usuario o contraseña incorrectos, no autorizado) o no se pudo llegar al balanceador.</span></div>
+    <div><span class="badge warn">REJECTED</span><span>Conectó, pero el broker rechazó la publicación (PUBACK «Not authorized»: el ACL no permite ese tópico) o no confirmó a tiempo.</span></div>
+  </div>
+</section>
+
+<section class="panel" id="backend-panel">
+  <div class="row spread">
+    <h2>Salud del backend</h2>
+    <button id="refresh-backend">Actualizar</button>
+  </div>
+  <div class="msg" id="backend-msg"></div>
+  <div id="backend-body"></div>
+</section>
+
+</main>
+<script>
+"use strict";
+const $ = (sel) => document.querySelector(sel);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const badge = (text, cls) => `<span class="badge ${cls || ""}">${esc(text)}</span>`;
+const fmtNum = (n) => n == null ? "—" : Number(n).toLocaleString("es-PE");
+const fmtTime = (iso) => { if (!iso) return "—"; const d = new Date(iso); return isNaN(d) ? esc(iso) : d.toLocaleString("es-PE"); };
+function setMsg(el, text, cls) { el.className = "msg " + (cls || ""); el.innerHTML = text || ""; }
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  let body = null;
+  try { body = await res.json(); } catch (_) { /* no JSON */ }
+  if (!res.ok) { const err = new Error((body && body.error) || `HTTP ${res.status}`); err.status = res.status; err.body = body; throw err; }
+  return body;
+}
+
+function fmtUptime(s) {
+  if (s == null) return "—";
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return (d ? d + " d " : "") + h + " h " + m + " min";
+}
+
+// ---------------- brokers ----------------
+let lastBrokers = null, lastStats = {}, prevStats = {}, statsLoading = false;
+
+function vmBadge(s) { return badge(s === "RUNNING" ? "encendida" : (s === "TERMINATED" ? "apagada" : s || "?"), s === "RUNNING" ? "ok" : (s === "UNKNOWN" ? "" : "bad")); }
+function lbBadge(s) { return badge(s, s === "HEALTHY" ? "ok" : (s === "UNHEALTHY" ? "bad" : "")); }
+function connBadge(c) { return c == null ? badge("sin dato") : badge(c ? "conectado" : "desconectado", c ? "ok" : "bad"); }
+
+function counterRow(label, key, st, prev) {
+  const v = st && st.counters ? st.counters[key] : null;
+  let delta = "";
+  if (v != null && prev && prev.counters && prev.counters[key] != null && key !== "uptimeSeconds") {
+    const d = v - prev.counters[key];
+    delta = `<span class="delta">${d >= 0 ? "+" : ""}${fmtNum(d)}</span>`;
+  }
+  return `<dt>${label}</dt><dd>${key === "uptimeSeconds" ? fmtUptime(v) : fmtNum(v)}${delta}</dd>`;
+}
+
+function renderCards() {
+  const names = lastBrokers ? lastBrokers.brokers.map((b) => b.name) : (window.cfg ? window.cfg.brokerNames : []);
+  $("#broker-cards").innerHTML = names.map((name) => {
+    const b = lastBrokers ? lastBrokers.brokers.find((x) => x.name === name) : null;
+    const st = lastStats[name], prev = prevStats[name];
+    let stats;
+    if (statsLoading && !st) stats = `<p class="small muted spinner">Leyendo contadores por SSH…</p>`;
+    else if (!st) stats = `<p class="small muted">Contadores sin leer (botón «Contadores $SYS»).</p>`;
+    else {
+      const rows = st.source === "sys" ? [
+        counterRow("Mensajes recibidos", "messagesReceived", st, prev),
+        counterRow("Mensajes enviados", "messagesSent", st, prev),
+        counterRow("Publicaciones recibidas", "publishReceived", st, prev),
+        counterRow("Clientes conectados", "clientsConnected", st, prev),
+        counterRow("Uptime", "uptimeSeconds", st, prev),
+      ].join("") : "";
+      const log = st.logConnections ? `<dt>conexiones (log, ${esc(st.logConnections.windowMinutes)} min)</dt><dd>${fmtNum(st.logConnections.count)}</dd>` : "";
+      const notes = [st.error && `<div class="msg bad">${esc(st.error)}</div>`,
+                     st.sysError && `<div class="msg warn">$SYS: ${esc(st.sysError)}</div>`].filter(Boolean).join("");
+      stats = (rows || log ? `<dl class="kv">${rows}${log}</dl>` : "") + notes +
+              `<p class="small muted" style="margin-top:6px">${st.elapsedMs ? "SSH: " + fmtNum(st.elapsedMs) + " ms" : ""}${statsLoading ? " · actualizando…" : ""}</p>`;
+    }
+    return `<div class="card">
+      <h3>${esc(name)}</h3>
+      <dl class="kv">
+        <dt>VM</dt><dd>${b ? vmBadge(b.vmStatus) : badge("…")}</dd>
+        <dt>Balanceador</dt><dd>${b ? lbBadge(b.lbHealth) : badge("…")}</dd>
+        <dt>Backend</dt><dd>${b ? connBadge(b.backendConnected) : badge("…")}</dd>
+        ${b && b.internalIp ? `<dt>IP interna</dt><dd>${esc(b.internalIp)}</dd>` : ""}
+      </dl>
+      ${b && b.lastError ? `<div class="msg bad">Último error (backend): ${esc(b.lastError)}</div>` : ""}
+      ${stats}
+    </div>`;
+  }).join("");
+}
+
+async function loadBrokers(fresh) {
+  $("#refresh").disabled = true;
+  setMsg($("#brokers-msg"), `<span class="spinner">Consultando gcloud…</span>`, "info");
+  try {
+    lastBrokers = await api("/api/brokers" + (fresh ? "?fresh=1" : ""));
+    const lb = lastBrokers.loadBalancer;
+    $("#lb-summary").innerHTML = `Balanceador ${esc(lb.host)}:${esc(lb.port)} (${esc(lb.backendService)}, ${esc(lb.region)}): ` +
+      badge(`${lb.healthy}/${lb.total} HEALTHY`, lb.healthy === lb.total && lb.total ? "ok" : (lb.healthy ? "warn" : "bad")) +
+      ` · leído ${fmtTime(lastBrokers.fetchedAt)}${lastBrokers.cached ? " (caché)" : ""}`;
+    const errs = Object.entries(lastBrokers.errors || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`);
+    if (lastBrokers.backend && lastBrokers.backend.error) errs.push("backend: " + esc(lastBrokers.backend.error));
+    if (lastBrokers.backend && !lastBrokers.backend.configured) errs.push("backend: sin credenciales de admin, «Backend» queda sin dato");
+    setMsg($("#brokers-msg"), errs.join("<br>"), errs.length ? "warn" : "");
+  } catch (e) {
+    setMsg($("#brokers-msg"), "Error: " + esc(e.message), "bad");
+  } finally {
+    $("#refresh").disabled = false;
+    renderCards();
+  }
+}
+
+async function loadStats() {
+  if (statsLoading) return;
+  statsLoading = true; $("#refresh-stats").disabled = true; renderCards();
+  try {
+    const res = await api("/api/brokers/stats");
+    prevStats = lastStats; lastStats = {};
+    res.brokers.forEach((b) => { lastStats[b.name] = b; });
+    if (res.errors && res.errors.instances) setMsg($("#brokers-msg"), "instances: " + esc(res.errors.instances), "warn");
+  } catch (e) {
+    setMsg($("#brokers-msg"), "Error leyendo contadores: " + esc(e.message), "bad");
+  } finally {
+    statsLoading = false; $("#refresh-stats").disabled = false; renderCards();
+  }
+}
+
+let timer = null;
+$("#auto").addEventListener("change", (e) => {
+  clearInterval(timer); timer = null;
+  if (e.target.checked) { const tick = () => { loadBrokers(false); loadStats(); }; tick(); timer = setInterval(tick, 10000); }
+});
+$("#refresh").addEventListener("click", () => loadBrokers(true));
+$("#refresh-stats").addEventListener("click", loadStats);
+
+// ---------------- send ----------------
+async function loadDevices() {
+  const sel = $("#device"), topicSel = $("#topic-device");
+  try {
+    const res = await api("/api/devices");
+    const opts = res.devices.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.deviceId)} (${esc(d.profile)})</option>`).join("");
+    sel.innerHTML = opts || `<option value="">(el feed no lista dispositivos)</option>`;
+    topicSel.innerHTML = opts + `<option value="dispositivo-ajeno">dispositivo-ajeno</option>`;
+    if (res.devices.length > 1) topicSel.selectedIndex = 1;
+    $("#send-info").textContent = `${res.devices.length} dispositivo(s) en el feed`;
+  } catch (e) {
+    sel.innerHTML = `<option value="">(sin dispositivos)</option>`;
+    topicSel.innerHTML = `<option value="dispositivo-ajeno">dispositivo-ajeno</option>`;
+    setMsg($("#send-msg"), "Dispositivos: " + esc(e.message), e.status === 503 ? "warn" : "bad");
+  }
+}
+
+$("#use-topic").addEventListener("change", (e) => { $("#topic-wrap").hidden = !e.target.checked; });
+$("#use-raw").addEventListener("change", (e) => { $("#raw-wrap").hidden = !e.target.checked; });
+
+const statusCls = { SENT: "ok", REFUSED: "bad", REJECTED: "warn" };
+$("#send-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const body = {
+    kind: f.kind.value,
+    device: f.device.value || undefined,
+    profile: f.profile.value || undefined,
+    durationMin: Number(f.durationMin.value),
+    count: parseInt(f.count.value, 10),
+    wrongPassword: f.wrongPassword.checked,
+  };
+  if ($("#use-topic").checked) body.topicDevice = f.topicDevice.value || undefined;
+  if ($("#use-raw").checked) body.rawPayload = f.rawPayload.value;
+  $("#send-btn").disabled = true;
+  setMsg($("#send-msg"), `<span class="spinner">Enviando ${esc(body.count)} intento(s)…</span>`, "info");
+  try {
+    const res = await api("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const counts = {};
+    res.attempts.forEach((a) => { counts[a.status] = (counts[a.status] || 0) + 1; });
+    setMsg($("#send-msg"), `Dispositivo <b>${esc(res.deviceId)}</b> (${esc(res.profile)}) → ${esc(res.broker)}${res.tls ? " TLS" : " <b>sin TLS (falta MQTT_CA_CERT)</b>"} · ` +
+      Object.entries(counts).map(([k, v]) => badge(`${v} ${k}`, statusCls[k])).join(" "), "");
+    const rows = res.attempts.map((a) => `<tr>
+      <td>${a.attempt}</td><td>${badge(a.status, statusCls[a.status])}</td>
+      <td>${esc(a.connected ? (a.publishReason || "") : a.connectReason)}</td>
+      <td class="mono">${esc(a.topic)}<br><span class="muted">${esc(a.payload)}</span></td>
+      <td>${fmtNum(a.elapsedMs)}</td></tr>`).join("");
+    const tbody = $("#results tbody");
+    tbody.innerHTML = rows + tbody.innerHTML;
+    $("#results").hidden = false;
+  } catch (e) {
+    setMsg($("#send-msg"), "Error: " + esc(e.message), "bad");
+  } finally {
+    $("#send-btn").disabled = false;
+  }
+});
+
+// ---------------- backend health ----------------
+async function loadBackend() {
+  $("#refresh-backend").disabled = true;
+  setMsg($("#backend-msg"), `<span class="spinner">Consultando backend…</span>`, "info");
+  try {
+    const h = await api("/api/backend-health");
+    const cls = { UP: "ok", DEGRADED: "warn", DOWN: "bad" }[h.status] || "";
+    const rej = h.rejectedSignals || {};
+    const byProfile = Object.entries(rej.byProfile || {}).map(([k, v]) => `${esc(k)}: ${fmtNum(v)}`).join(", ") || "—";
+    const last = rej.lastRejected;
+    const lastHtml = last ? `<pre class="small mono" style="white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 0">${esc(JSON.stringify(last, null, 2))}</pre>` : "—";
+    const brokers = (h.brokers || []).map((b) => `<div class="row" style="margin-top:6px">${connBadge(b.connected)}<span class="small" style="overflow-wrap:anywhere">${esc(b.brokerUrl)}</span>${b.lastError ? `<span class="small muted" style="overflow-wrap:anywhere">${esc(b.lastError)}</span>` : ""}</div>`).join("");
+    $("#backend-body").innerHTML = `
+      <div class="grid">
+        <div class="card"><h3>Estado</h3><p style="margin-top:8px">${badge(h.status || "?", cls)}</p>
+          <p class="small muted" style="margin-top:6px">Timeout de heartbeat: ${esc(h.heartbeatTimeoutSeconds ?? "—")} s</p>${brokers}</div>
+        <div class="card"><h3>Señales rechazadas</h3>
+          <dl class="kv"><dt>Total</dt><dd>${fmtNum(rej.total)}</dd><dt>Por perfil</dt><dd>${byProfile}</dd></dl>
+          <p class="small muted" style="margin-top:8px">Última rechazada:</p>${lastHtml}</div>
+      </div>`;
+    setMsg($("#backend-msg"), "");
+  } catch (e) {
+    $("#backend-body").innerHTML = "";
+    setMsg($("#backend-msg"), esc(e.message), e.status === 503 ? "warn" : "bad");
+  } finally {
+    $("#refresh-backend").disabled = false;
+  }
+}
+$("#refresh-backend").addEventListener("click", loadBackend);
+
+// ---------------- start ----------------
+(async () => {
+  try {
+    window.cfg = await api("/api/config");
+    const c = window.cfg;
+    $("#cfg").innerHTML = `MQTT ${esc(c.mqtt.host)}:${esc(c.mqtt.port)} ${c.mqtt.tls ? "TLS" : "(sin CA: sin TLS)"} · feed ${c.feedConfigured ? "configurado" : "no configurado"} · admin backend ${c.adminConfigured ? "configurado" : "no configurado"} · GCP ${esc(c.gcpProject)} / ${esc(c.gcpZone)}`;
+  } catch (e) { $("#cfg").textContent = "No se pudo leer la configuración: " + e.message; }
+  renderCards();
+  loadBrokers(false); loadDevices(); loadBackend();
+})();
+</script>
+</body>
+</html>

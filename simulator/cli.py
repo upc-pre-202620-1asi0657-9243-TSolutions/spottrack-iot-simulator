@@ -533,6 +533,12 @@ def cmd_send(args):
     print(_color(f"SENT     broker acknowledged (QoS 1): {result.publish_reason}", GREEN))
 
 
+def cmd_console(args):
+    """Local broker console (page + JSON API) for the class demo; binds to 127.0.0.1 only."""
+    from console.server import run
+    run(port=args.port)
+
+
 # ---------------- parser ----------------
 
 def build_parser():
@@ -653,6 +659,11 @@ def build_parser():
     p.add_argument("--wrong-password", action="store_true", help="log in with a wrong password (must be refused)")
     p.add_argument("--payload", help="raw body to send instead of the generated one (e.g. malformed JSON)")
     p.set_defaults(func=cmd_send)
+
+    p = sub.add_parser("console", help="local web console to watch and probe the MQTT brokers (127.0.0.1)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("CONSOLE_PORT", 5050)),
+                   help="local port (default CONSOLE_PORT or 5050)")
+    p.set_defaults(func=cmd_console)
 
     return parser
 
