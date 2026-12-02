@@ -309,3 +309,71 @@ python simulator/cli.py send $LB --wrong-password                           # wr
 python simulator/cli.py send $LB --topic-device <otherDeviceId>             # ACL: REJECTED (Not authorized)
 python simulator/cli.py send $LB --payload '{not json'                      # backend counts it as rejected
 ```
+
+## Consola de brokers
+
+Página local (`simulator/console/index.html` + `simulator/console/server.py`, Flask) para probar los
+brokers MQTT en una demo de clase: estado de las 3 VMs, salud en el balanceador, contadores de cada
+Mosquitto, envío de señales de prueba y salud del backend. Escucha **solo en 127.0.0.1** (puerto 5050
+por defecto) y nunca devuelve ni registra secretos (token del feed, contraseñas de dispositivos, contraseña
+de admin, JWT).
+
+Requisitos: `gcloud` autenticado con acceso al proyecto (lectura de Compute y SSH por IAP a las VMs) y la CA
+de los brokers para hablar TLS con el balanceador.
+
+```bash
+export SIMULATION_FEED_URL=https://136-112-111-65.sslip.io/api/v1/monitoring/simulation/devices
+export SIMULATOR_API_TOKEN="$(gcloud secrets versions access latest --secret=spottrack-dev-simulator-api-token)"
+export MQTT_HOST=136.112.191.38 MQTT_PORT=8883
+export MQTT_CA_CERT=ca.pem        # ./tf.sh dev output -raw mqtt_ca_cert > ca.pem (o MQTT_CA_CERT_B64)
+# opcional, para el panel «Salud del backend» y la columna «Backend» de cada broker:
+export SPOTTRACK_ADMIN_EMAIL=admin@... SPOTTRACK_ADMIN_PASSWORD=...
+# opcionales: SPOTTRACK_API (https://136-112-111-65.sslip.io), GCP_PROJECT (spottrack-507400),
+#             GCP_ZONE (us-central1-a), CONSOLE_PORT (5050)
+
+python simulator/cli.py console          # o: python simulator/console/server.py
+# abrir http://127.0.0.1:5050/
+```
+
+Qué muestra cada panel:
+
+* **Brokers** (una tarjeta por VM): `VM` = estado de la instancia (`gcloud compute instances list`);
+  `Balanceador` = `HEALTHY`/`UNHEALTHY`/`UNKNOWN` según `gcloud compute backend-services get-health
+  spottrack-dev-mqtt-backend` (una VM apagada sale `UNKNOWN`); `Backend` = si el backend tiene su
+  suscripción a ese broker conectada (de `/api/v1/monitoring/health`, solo con credenciales de admin) y
+  su último error. Arriba, el resumen del balanceador (`n/3 HEALTHY`). Se consulta en paralelo y se guarda
+  10 s en caché; «Actualizar» fuerza una lectura nueva y «Auto (10 s)» refresca solo.
+* **Contadores $SYS** (botón aparte): por cada VM encendida abre `gcloud compute ssh --tunnel-through-iap` y
+  lee `$SYS/broker/messages/received|sent`, `$SYS/broker/publish/messages/received`,
+  `$SYS/broker/clients/connected` y `$SYS/broker/uptime` con `mosquitto_sub` dentro del contenedor
+  `mosquitto`. El `+n` junto a cada número es la diferencia con la lectura anterior. Siempre cuenta además
+  las líneas «New client connected» del log de los últimos 10 minutos, rotulado **conexiones (log)**: es lo
+  que queda cuando `$SYS` no está permitido (el rol `admin` de dynsec se reduce a `$CONTROL/#` en
+  `broker-startup.sh`, así que lo normal es ver «$SYS no permitido» y usar el conteo del log). Un error en un
+  broker se muestra en su tarjeta sin tumbar las demás.
+* **Enviar señal**: se conecta como un dispositivo del feed de simulación (sus credenciales) **a través del
+  balanceador**, MQTT 5 + QoS 1, y publica `motion` o `heartbeat` 1 a 20 veces. Opciones para las pruebas
+  de seguridad: contraseña incorrecta, tópico de otro dispositivo y payload crudo. Cada intento muestra:
+  * `SENT`: el broker aceptó la conexión y confirmó la publicación (PUBACK). Un payload inválido llega como
+    `SENT`; quien lo rechaza es el backend (aparece en «señales rechazadas»).
+  * `REFUSED`: el broker rechazó la conexión (CONNACK: credenciales malas) o no se pudo llegar.
+  * `REJECTED`: conectó pero el broker rechazó la publicación (PUBACK `Not authorized`, ACL) o no hubo PUBACK.
+* **Salud del backend**: `status` (`UP`/`DEGRADED`/`DOWN`), conexión a cada broker, total de señales
+  rechazadas por perfil y la última rechazada. Sin `SPOTTRACK_ADMIN_EMAIL/PASSWORD` responde 503 con un
+  mensaje claro.
+
+Cómo se obtiene la contraseña del admin de dynsec para `$SYS`: **nunca pasa por la laptop**. El script
+remoto va por stdin (`--command "sudo bash -s"`), así no aparece en `ps`; en la VM (Container-Optimized OS,
+sin gcloud) lee el secreto `spottrack-dev-mqtt-broker-users` con el token de la cuenta de servicio de la VM
+(igual que `broker-startup.sh`) y toma la línea de `spottrack-dynsec-admin`. Se la pasa a `docker exec` como
+variable heredada (`-e MQ_PW`, sin valor en la línea de comandos) y a `mosquitto_sub` mediante un archivo de
+opciones temporal (`$XDG_CONFIG_HOME/mosquitto_sub`), no con `-P`.
+
+Limitaciones:
+
+* Los contadores `$SYS` son de cada broker **desde su último arranque**; al reiniciar una VM vuelven a 0.
+* El balanceador TCP elige el broker por **hash de la conexión**: desde la consola no se puede escoger a
+  qué broker llega un envío. Para ver a cuál llegó, comparar los deltas de los contadores antes y después.
+* Los contadores van por SSH a través de IAP: tardan varios segundos (hasta ~25 s por broker, en paralelo)
+  y la primera vez `gcloud` puede generar la clave SSH. Con las VMs apagadas no se intenta el SSH.
+* Es una herramienta de desarrollo (servidor de Flask), solo para uso local.
