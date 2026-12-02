@@ -286,3 +286,26 @@ python simulator/cli.py watch
 
 Without Docker, the same works from a venv: `SIMULATOR_HOST` defaults to `127.0.0.1`, so
 the API stays local unless you set it to `0.0.0.0` on purpose.
+
+## Sending a single test signal (`send`)
+
+`send` acts as one device and publishes one signal straight to the broker, without the simulator
+API, the occupancy model or the rate control. Use it to check the chain device → load balancer →
+broker → backend, or to probe the broker rules. It connects with MQTT 5 and QoS 1, so the broker's
+answer (CONNACK / PUBACK reason) is printed. Exit code: 0 sent, 1 refused or rejected, 2 usage error.
+
+```bash
+CA=ca.pem   # ./tf.sh dev output -raw mqtt_ca_cert > ca.pem (spottrack-platform/infra/terraform)
+LB="--mqtt-host 136.112.191.38 --mqtt-port 8883 --ca-cert $CA"
+
+# take the first device of the simulation feed (SIMULATION_FEED_URL + SIMULATOR_API_TOKEN) and send motion
+python simulator/cli.py send motion $LB --duration-min 10
+python simulator/cli.py send heartbeat $LB --device <deviceId>
+python simulator/cli.py send motion $LB --profile compact-emulator        # other vendor format
+
+# security probes (all must fail)
+python simulator/cli.py send $LB --username fake --password x               # unknown device: REFUSED
+python simulator/cli.py send $LB --wrong-password                           # wrong secret: REFUSED
+python simulator/cli.py send $LB --topic-device <otherDeviceId>             # ACL: REJECTED (Not authorized)
+python simulator/cli.py send $LB --payload '{not json'                      # backend counts it as rejected
+```
