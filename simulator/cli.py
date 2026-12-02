@@ -15,13 +15,20 @@ import requests  # noqa: E402
 DEFAULT_URL = os.environ.get("SIMULATOR_URL", "http://localhost:5000")
 MQTT_HOST = os.environ.get("MQTT_HOST", "localhost")
 MQTT_PORT = int(os.environ.get("MQTT_PORT", 1883))
-BACKEND_DEVICES_URL = os.environ.get("BACKEND_DEVICES_URL", "http://localhost:8080/api/devices")
+# LEGACY: plain list [{"deviceId"}] of devices; no default (the old /api/devices endpoint is gone)
+BACKEND_DEVICES_URL = os.environ.get("BACKEND_DEVICES_URL") or None
 TOPIC_PREFIX = os.environ.get("MQTT_TOPIC_PREFIX", "sensors")
 # Brokers endurecidos (Iteracion 5): CA del TLS y JSON {device_id: secreto}
 MQTT_CA_CERT = os.environ.get("MQTT_CA_CERT") or None
+# same CA as base64 of the PEM, for env files / containers without a mounted file
+MQTT_CA_CERT_B64 = os.environ.get("MQTT_CA_CERT_B64") or None
 MQTT_CREDENTIALS_FILE = os.environ.get("MQTT_CREDENTIALS_FILE") or None
 # TA-04: payloadJson del QR de pairing (deviceId, secret, host, port, caSha256, exp, profile)
 PAIRING_JSON = os.environ.get("PAIRING_JSON") or None
+# Simulation feed: the backend lists the sensors of gyms with "simulated traffic" enabled
+SIMULATION_FEED_URL = os.environ.get("SIMULATION_FEED_URL") or None
+SIMULATOR_API_TOKEN = os.environ.get("SIMULATOR_API_TOKEN") or None
+FEED_POLL_SECONDS = float(os.environ.get("FEED_POLL_SECONDS", 30))
 # Iteracion 4 (DDR-10): ventana minima por sensor entre publicaciones y probabilidad de cambio de estado
 MIN_PUBLISH_WINDOW_MS = int(os.environ.get("MIN_PUBLISH_WINDOW_MS", 10000))
 STATE_CHANGE_PROBABILITY = float(os.environ.get("STATE_CHANGE_PROBABILITY", 0.3))
@@ -50,6 +57,25 @@ def _ago(iso_ts):
     if delta < 3600:
         return f"{delta / 60:.0f}m ago"
     return f"{delta / 3600:.1f}h ago"
+
+
+def resolve_ca_cert(path, b64):
+    """CA file to use: the given path, or MQTT_CA_CERT_B64 decoded into a private temp file."""
+    if path or not b64:
+        return path
+    import base64
+    import binascii
+    import tempfile
+    try:
+        pem = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("MQTT_CA_CERT_B64 is not valid base64") from None
+    if b"-----BEGIN CERTIFICATE-----" not in pem:
+        raise ValueError("MQTT_CA_CERT_B64 does not contain a PEM certificate")
+    fd, ca_path = tempfile.mkstemp(prefix="spottrack-mqtt-ca-", suffix=".crt")
+    with os.fdopen(fd, "wb") as f:
+        f.write(pem)
+    return ca_path
 
 
 # ---------------- HTTP helpers ----------------
@@ -102,6 +128,22 @@ def _render_rate_control(stats):
     return lines
 
 
+def _render_device_source(stats):
+    source = stats.get("deviceSource")
+    if source == "pairing":
+        return "  device source     pairing QR"
+    if source == "feed":
+        feed = stats.get("simulationFeed") or {}
+        line = (f"  device source     simulation feed {feed.get('url')} "
+                f"(every {feed.get('pollSeconds')}s, last poll {_ago(feed.get('lastPollAt'))})")
+        if feed.get("lastError"):
+            line += "\n" + _color(f"  feed error        {feed['lastError']}", YELLOW)
+        return line
+    if source == "backend":
+        return f"  device source     device list {stats['backendDevicesUrl']}"
+    return "  device source     manual (`devices` command)"
+
+
 def _render_stats(stats):
     mqtt_stats = stats["mqtt"]
     lines = [
@@ -111,8 +153,7 @@ def _render_stats(stats):
         f"  heartbeat         {_ok(stats['heartbeatRunning'])} (every {stats['heartbeatIntervalSeconds']}s)",
         f"  devices loaded    {stats['deviceCount']}",
         f"  last device sync  {_ago(stats['lastUpdateAt'])}",
-        f"  backend           {stats['backendDevicesUrl']}"
-        + (" (not used: devices come from the pairing QR)" if stats.get("deviceSource") == "pairing" else ""),
+        _render_device_source(stats),
         "",
         "MQTT publisher",
         f"  broker            {mqtt_stats['host']}:{mqtt_stats['port']} (prefix {mqtt_stats['topicPrefix']}/)",
@@ -188,6 +229,7 @@ def cmd_serve(args):
     from interfaces.api import SimulatorApi
     from interfaces.mqtt_publisher import MqttPublisher, load_credentials
     from interfaces.rate_controlled_publisher import RateControlledTelemetryPublisher
+    from interfaces.simulation_feed_source import SimulationFeedSource
     from model.occupancy import OccupancySampler
     from model.pairing import PairingError, load_pairings
     from model.signal import SignalDurationConfig
@@ -197,14 +239,37 @@ def cmd_serve(args):
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
 
+    try:
+        ca_cert = resolve_ca_cert(args.ca_cert, MQTT_CA_CERT_B64)
+    except ValueError as e:
+        print(_color(str(e), RED), file=sys.stderr)
+        raise SystemExit(2)
+
     pairing_texts = args.pairing_json or ([PAIRING_JSON] if PAIRING_JSON else [])
+    feed_mode = bool(args.feed_url)
+    sources = [name for name, used in (("--pairing-json/PAIRING_JSON", bool(pairing_texts)),
+                                       ("--credentials-file", bool(args.credentials_file)),
+                                       ("--feed-url/SIMULATION_FEED_URL", feed_mode)) if used]
+    if len(sources) > 1:
+        print(_color(f"Use only one device source, not both: {' and '.join(sources)}.", RED), file=sys.stderr)
+        raise SystemExit(2)
+    if feed_mode and not args.simulator_token:
+        print(_color("The simulation feed needs SIMULATOR_API_TOKEN / --simulator-token.", RED), file=sys.stderr)
+        raise SystemExit(2)
+    if args.feed_poll_seconds <= 0:
+        print(_color("--feed-poll-seconds must be > 0", RED), file=sys.stderr)
+        raise SystemExit(2)
+
     mqtt_host, mqtt_port, profiles, initial_devices = args.mqtt_host, args.mqtt_port, None, None
-    if pairing_texts:
-        if args.credentials_file:
-            print(_color("Use either --pairing-json/PAIRING_JSON or --credentials-file, not both.", RED), file=sys.stderr)
-            raise SystemExit(2)
+    if feed_mode:
+        # per-device logins arrive with the feed; start with none
+        credentials = {}
+        if not ca_cert:
+            logging.getLogger("simulation-feed").warning(
+                "No MQTT CA (MQTT_CA_CERT / MQTT_CA_CERT_B64): connecting without TLS to %s:%s", mqtt_host, mqtt_port)
+    elif pairing_texts:
         try:
-            paired = load_pairings(pairing_texts, args.ca_cert)
+            paired = load_pairings(pairing_texts, ca_cert)
         except (PairingError, OSError) as e:
             # QR invalido, caducado o CA que no coincide: no se conecta ni se envian credenciales
             print(_color(f"Pairing rejected: {e}", RED), file=sys.stderr)
@@ -234,7 +299,7 @@ def cmd_serve(args):
         port=mqtt_port,
         topic_prefix=args.topic_prefix,
         credentials=credentials,
-        ca_cert=args.ca_cert,
+        ca_cert=ca_cert,
         profiles=profiles,
     )
     publisher = RateControlledTelemetryPublisher(mqtt_publisher, min_window_ms=args.min_window_ms)
@@ -248,6 +313,8 @@ def cmd_serve(args):
         emit_interval_seconds=args.interval,
         heartbeat_interval_seconds=args.heartbeat_interval,
         initial_device_ids=initial_devices,
+        device_feed=SimulationFeedSource(args.feed_url, args.simulator_token, publisher,
+                                         poll_seconds=args.feed_poll_seconds) if feed_mode else None,
     )
     api.run(host=args.host, port=args.port)
 
@@ -299,7 +366,7 @@ def cmd_update(args):
     if args.json:
         return _emit_json(body)
     if code == 200:
-        print(_color(f"Loaded {body['count']} device(s) from the backend.", GREEN))
+        print(_color(f"Loaded {body['count']} device(s) from the device source.", GREEN))
         for device_id in body["deviceIds"]:
             print(f"  - {device_id}")
     else:
@@ -401,8 +468,9 @@ def cmd_listen(args):
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
     if args.username:
         client.username_pw_set(args.username, args.password)
-    if args.ca_cert:
-        client.tls_set(ca_certs=args.ca_cert)
+    ca_cert = resolve_ca_cert(args.ca_cert, MQTT_CA_CERT_B64)
+    if ca_cert:
+        client.tls_set(ca_certs=ca_cert)
     client.on_connect = on_connect
     client.on_message = on_message
     try:
@@ -435,13 +503,23 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("serve", help="run the simulator (API + emission loop)")
-    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--host", default=os.environ.get("SIMULATOR_HOST", "127.0.0.1"),
+                   help="address the HTTP API binds to (default SIMULATOR_HOST or 127.0.0.1)")
     p.add_argument("--port", type=int, default=int(os.environ.get("SIMULATOR_PORT", 5000)))
     p.add_argument("--mqtt-host", default=MQTT_HOST)
     p.add_argument("--mqtt-port", type=int, default=MQTT_PORT)
     p.add_argument("--topic-prefix", default=TOPIC_PREFIX)
-    p.add_argument("--backend-url", default=BACKEND_DEVICES_URL)
-    p.add_argument("--ca-cert", default=MQTT_CA_CERT, help="CA file to connect with TLS")
+    p.add_argument("--backend-url", default=BACKEND_DEVICES_URL,
+                   help="LEGACY: url returning [{\"deviceId\"}] for `update` (default BACKEND_DEVICES_URL, none)")
+    p.add_argument("--feed-url", default=SIMULATION_FEED_URL,
+                   help="backend simulation feed (default SIMULATION_FEED_URL); devices, logins and "
+                        "profiles come from it, polled every --feed-poll-seconds")
+    p.add_argument("--simulator-token", default=SIMULATOR_API_TOKEN,
+                   help="X-Simulator-Token for the feed (default SIMULATOR_API_TOKEN)")
+    p.add_argument("--feed-poll-seconds", type=float, default=FEED_POLL_SECONDS,
+                   help="seconds between feed polls (default FEED_POLL_SECONDS or 30)")
+    p.add_argument("--ca-cert", default=MQTT_CA_CERT,
+                   help="CA file to connect with TLS (default MQTT_CA_CERT; or MQTT_CA_CERT_B64)")
     p.add_argument("--credentials-file", default=MQTT_CREDENTIALS_FILE,
                    help="LEGACY (static brokers): JSON {device_id: password}; one authenticated connection per device")
     p.add_argument("--pairing-json", action="append", metavar="PAYLOAD_JSON",
@@ -466,7 +544,7 @@ def build_parser():
     sub.add_parser("health", parents=[common], help="quick liveness check").set_defaults(func=cmd_health)
     sub.add_parser("status", parents=[common], help="devices currently loaded").set_defaults(func=cmd_status)
     sub.add_parser("stats", parents=[common], help="full simulator + MQTT publisher stats").set_defaults(func=cmd_stats)
-    sub.add_parser("update", parents=[common], help="reload devices from the backend").set_defaults(func=cmd_update)
+    sub.add_parser("update", parents=[common], help="reload devices now (simulation feed or device list)").set_defaults(func=cmd_update)
 
     p = sub.add_parser("signals", parents=[common], help="recent signals and whether they were sent")
     p.add_argument("-n", "--limit", type=int, default=10)

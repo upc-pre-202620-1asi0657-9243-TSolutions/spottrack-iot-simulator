@@ -8,6 +8,7 @@ from flask import Flask, jsonify, request
 
 from interfaces.rate_controlled_publisher import RateControlledTelemetryPublisher
 from model.occupancy import FREE, OCCUPIED, OccupancySampler
+from model.simulation_feed import FeedError
 
 logger = logging.getLogger(__name__)
 
@@ -19,10 +20,11 @@ class SimulatorApi:
         self,
         sampler: OccupancySampler,
         publisher: RateControlledTelemetryPublisher,
-        backend_devices_url: str,
+        backend_devices_url=None,
         emit_interval_seconds: int = 8,
         heartbeat_interval_seconds: int = 10,
-        initial_device_ids=None
+        initial_device_ids=None,
+        device_feed=None,
     ):
         self._sampler = sampler
         self._publisher = publisher
@@ -32,6 +34,8 @@ class SimulatorApi:
         # paired devices start loaded: they do not depend on the backend's device list
         self._device_ids = list(initial_device_ids or [])
         self._paired = bool(self._device_ids)
+        # simulation feed: the backend decides which devices publish (gyms with simulated traffic)
+        self._device_feed = device_feed
         self._started_at = datetime.now(timezone.utc)
         self._last_update_at = None
         self._last_update_error = None
@@ -43,6 +47,19 @@ class SimulatorApi:
         self._register_routes()
 
     # ---------- devices ----------
+
+    @property
+    def device_source(self) -> str:
+        if self._paired:
+            return "pairing"
+        if self._device_feed is not None:
+            return "feed"
+        return "backend" if self._backend_devices_url else "manual"
+
+    def _load_devices(self, device_ids):
+        self._device_ids = list(device_ids)
+        self._publisher.set_devices(self._device_ids)
+        self._last_update_at = datetime.now(timezone.utc).isoformat()
 
     def _fetch_devices(self):
         response = requests.get(self._backend_devices_url, timeout=5)
@@ -70,10 +87,18 @@ class SimulatorApi:
         def update_devices():
             if self._paired:
                 return jsonify({"status": "error", "message": "devices come from the pairing QR"}), 409
+            if self._device_feed is not None:
+                # poll the simulation feed now instead of waiting for the next tick
+                try:
+                    self._device_feed.refresh()
+                except FeedError as e:
+                    return jsonify({"status": "error", "message": str(e)}), 502
+                return jsonify({"status": "ok", "count": len(self._device_ids), "deviceIds": self._device_ids}), 200
+            if not self._backend_devices_url:
+                return jsonify({"status": "error", "message": "no device source configured: set "
+                                "SIMULATION_FEED_URL (+ SIMULATOR_API_TOKEN) or BACKEND_DEVICES_URL"}), 409
             try:
-                self._device_ids = self._fetch_devices()
-                self._publisher.set_devices(self._device_ids)
-                self._last_update_at = datetime.now(timezone.utc).isoformat()
+                self._load_devices(self._fetch_devices())
                 self._last_update_error = None
                 return jsonify({"status": "ok", "count": len(self._device_ids), "deviceIds": self._device_ids}), 200
             except (requests.RequestException, ValueError, KeyError, TypeError) as e:
@@ -90,13 +115,13 @@ class SimulatorApi:
             """Carga ids de dispositivos a mano (útil para probar sin el backend)."""
             if self._paired:
                 return jsonify({"status": "error", "message": "devices come from the pairing QR"}), 409
+            if self._device_feed is not None:
+                return jsonify({"status": "error", "message": "devices come from the simulation feed"}), 409
             body = request.get_json(silent=True) or {}
             device_ids = body.get("deviceIds")
             if not isinstance(device_ids, list) or not all(isinstance(d, str) for d in device_ids):
                 return jsonify({"status": "error", "message": "deviceIds must be a list of strings"}), 400
-            self._device_ids = device_ids
-            self._publisher.set_devices(self._device_ids)
-            self._last_update_at = datetime.now(timezone.utc).isoformat()
+            self._load_devices(device_ids)
             return jsonify({"status": "ok", "count": len(self._device_ids), "deviceIds": self._device_ids}), 200
 
         @app.route("/stats", methods=["GET"])
@@ -111,7 +136,8 @@ class SimulatorApi:
                 "backendDevicesUrl": self._backend_devices_url,
                 "deviceCount": len(self._device_ids),
                 "deviceIds": self._device_ids,
-                "deviceSource": "pairing" if self._paired else "backend",
+                "deviceSource": self.device_source,
+                "simulationFeed": self._device_feed.stats() if self._device_feed is not None else None,
                 "lastUpdateAt": self._last_update_at,
                 "lastUpdateError": self._last_update_error,
                 "stateChangeProbability": self._sampler.change_probability,
@@ -208,11 +234,12 @@ class SimulatorApi:
                 logger.exception("Heartbeat loop error: %s", e)
             time.sleep(self._heartbeat_interval_seconds)
 
-    def run(self, host: str = "0.0.0.0", port: int = 5000):
+    def run(self, host: str = "127.0.0.1", port: int = 5000):
         self._publisher.connect()
         if self._device_ids:
-            self._publisher.set_devices(self._device_ids)
-            self._last_update_at = datetime.now(timezone.utc).isoformat()
+            self._load_devices(self._device_ids)
+        if self._device_feed is not None:
+            self._device_feed.start(on_devices=self._load_devices)
         threading.Thread(target=self._simulation_loop, daemon=True).start()
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
         logger.info("Simulator API listening on %s:%s", host, port)
